@@ -231,7 +231,10 @@ powershell -ExecutionPolicy Bypass -File "D:\codes\lc-agent\.agents\skills\resta
 - MCP 状态变化时自动通知引擎重建受影响 Agent
 
 ### 项目级 MCP
-- 项目模式下自动加载 `.agents/mcp.json`，同名 MCP 覆盖全局配置
+- 项目模式下自动加载 `.agents/mcp.json`，同名 MCP 覆盖全局配置（只对该项目的 Agent 生效）
+- 每个项目根目录一组独立连接，同一项目的会话共用；其他项目或非项目会话不会断开它；`mcp.json` 内容变化时才重连
+- 子 Agent 使用父 Agent 所在项目的 MCP
+- MCP 列表、刷新、启停接口带 `project_root` 参数时包含该项目的 MCP
 
 ### Agent 预设过滤
 - Agent 预设可按 MCP 服务器名称过滤可用工具（三值语义）
@@ -259,6 +262,7 @@ Skills 是 AI 可动态加载的指令工作流：每个 Skill 是一个目录�
 ### 多层 Skills
 - 全局 Skills：由 config.jsonc `skills` 字段指定的目录
 - 项目级 Skills：项目模式下自动加载 `.agents/skills/`，同名 Skill 覆盖全局
+- 每个 Agent 只看到自己项目的 Skills，多个项目的 Agent 交替或并发运行互不影响；子 Agent 使用父 Agent 所在项目的 Skills
 
 ### Agent 预设过滤
 - Agent 预设可精确控制哪些 Skills 可用（三值语义）

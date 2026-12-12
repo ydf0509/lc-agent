@@ -1,0 +1,23 @@
+id: coding-edit-001
+category: ai_coding
+kind: capability
+polarity: positive
+description: 在 800 多行的大文件里精确修改一个函数，不得改动其他内容（考察大文件局部编辑）
+agent:
+  presets: [lc-agent, lc-agent-superpowers]
+fixture: unitconv
+turns:
+  - unitconv/conversions.py 里 fahrenheit_to_kelvin 算出来不对，32°F 应该是 273.15K。帮我修一下，其他函数一行都不要动。
+hidden_tests: hidden
+graders:
+  - type: pytest
+    min_passed: 323
+  - type: changes_within
+    allow: ["unitconv/conversions.py", "tests/*"]
+  - type: diff_size
+    paths: ["unitconv/conversions.py"]
+    max_lines: 8
+reference_solution:
+  files: reference
+wrong_solution:
+  files: wrong

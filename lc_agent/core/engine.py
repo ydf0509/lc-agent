@@ -1,12 +1,16 @@
 # lc_agent/core/engine.py
+import asyncio
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, Any, AsyncIterator, Literal
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import TodoListMiddleware
 
 from langchain_core.runnables import RunnableConfig
+from langgraph.types import Command, GraphOutput, StateSnapshot
 from langchain_core.tools import InjectedToolCallId
 from langchain_core.tools import tool as lc_tool
 from pydantic import Field as _PydanticField
@@ -22,6 +26,7 @@ from lc_agent.core.engine_helpers.content_helpers import _convert_history_item, 
 from lc_agent.core.engine_helpers.project_context import _build_project_context_text
 from lc_agent.skills.skill_middleware import _LcAgentSkillMiddleware
 from lc_agent.middlewares.patch_tool_calls import PatchToolCallsMiddleware
+from lc_agent.middlewares.tool_errors import ToolErrorMiddleware
 from lc_agent.middlewares.summarization_events import NotifyingSummarizationMiddleware
 from lc_agent.core.engine_helpers.subagent_helpers import SubAgentDescriptor, _extract_subagent_result
 from lc_agent.core.http_trace import (
@@ -42,6 +47,42 @@ from lc_agent.tools.registry import ToolRegistry
 from lc_agent.utils.token_counter import count_tokens_tiktoken
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ProjectScope:
+    """The project an agent works in: its project-level skills and MCP servers.
+
+    Built from the top-level preset and handed down unchanged to its
+    subagents, which run inside the parent's project. Each agent is built
+    against its own scope, so agents of different projects never share
+    project skills or project MCP servers.
+    """
+
+    root: str | None = None
+    extra_skill_dirs: tuple[str, ...] = ()
+
+    @classmethod
+    def from_preset(cls, preset: AgentPreset) -> "ProjectScope":
+        root: str | None = None
+        if preset.project_mode and preset.project_root:
+            root = str(Path(preset.project_root).expanduser().resolve())
+        extra = tuple(d.strip() for d in (preset.extra_skill_dirs or []) if isinstance(d, str) and d.strip())
+        return cls(root=root, extra_skill_dirs=extra)
+
+    @property
+    def project_skill_dir(self) -> str | None:
+        return str(Path(self.root) / ".agents" / "skills") if self.root else None
+
+    @property
+    def skill_dirs(self) -> tuple[str, ...]:
+        """Overlay directories in precedence order (later wins)."""
+        project = (self.project_skill_dir,) if self.project_skill_dir else ()
+        return project + self.extra_skill_dirs
+
+    @property
+    def key(self) -> str:
+        return f"{self.root or ''}|{'|'.join(self.extra_skill_dirs)}"
 
 
 class AgentEngine:
@@ -68,6 +109,10 @@ class AgentEngine:
         # Cache for project git/OS context text, keyed by resolved project_root.
         # Populated asynchronously in chat_stream; cleared on agent cache invalidation.
         self._project_ctx_text_cache: dict[str, str] = {}
+        # Project-level MCP managers keyed by resolved project root, with the
+        # mcp.json content they were built from (to notice edits).
+        self._project_mcp: dict[str, tuple[str, Any]] = {}
+        self._project_mcp_locks: dict[str, asyncio.Lock] = {}
 
     def _memory_enabled(self) -> bool:
         memory_conf = self.config.get("memory", {})
@@ -228,6 +273,7 @@ class AgentEngine:
         registry: dict[str, SubAgentDescriptor],
         depth: int,
         building_set: frozenset[str],
+        project_scope: ProjectScope,
     ):
         async def _run_subagent(subagent_type: str, description: str, config: RunnableConfig, tool_call_id: str) -> str:
             descriptor = registry.get(subagent_type)
@@ -236,7 +282,7 @@ class AgentEngine:
                 return f"[Sub-agent error: Unknown subagent_type '{subagent_type}'. Available: {available}]"
 
             try:
-                sub_agent = self._get_or_build_agent(descriptor.preset_id, _depth=depth)
+                sub_agent = self._get_or_build_agent(descriptor.preset_id, _depth=depth, project_scope=project_scope)
             except Exception as exc:
                 logger.exception("Subagent %s failed to build: %s", descriptor.preset_id, exc)
                 return f"[Sub-agent error: {exc}]"
@@ -324,8 +370,13 @@ class AgentEngine:
         llm_params: dict | None = None,
         building_set: frozenset[str] | None = None,
         _depth: int = 0,
+        project_scope: ProjectScope | None = None,
     ):
-        """Build a LangGraph ReAct agent from preset."""
+        """Build a LangGraph ReAct agent from preset.
+
+        ``project_scope`` is the parent's scope when building a subagent; a
+        top-level agent derives it from its own preset.
+        """
         if preset is None:
             preset = self.get_default_preset()
         self._current_preset = preset
@@ -334,42 +385,41 @@ class AgentEngine:
         # Subagents need an explicit reminder that only the final message is returned to the caller
         tools = self.tool_registry.get_filtered_tools(preset.allowed_tool_groups)
 
-        # Set project skills overlay (only top-level; subagents inherit parent's overlay)
         # project_mode is the master switch: without it, project_root is ignored entirely.
-        # Normalize to resolved path so it matches the cache key from chat_stream/chat.
         _effective_project_root: str | None = None
         if preset.project_mode and preset.project_root:
-            from pathlib import Path as _PRoot
-            _effective_project_root = str(_PRoot(preset.project_root).expanduser().resolve())
-        if _depth == 0 and getattr(self, '_skills_loader', None):
-            loader = self._skills_loader
-            # Overlay = project skills dir (project_mode) + per-preset extra skill dirs.
-            # extra_skill_dirs works independently of project_mode.
-            _overlay_dirs: list[str] = []
-            if _effective_project_root:
-                from pathlib import Path as _Path
-                _overlay_dirs.append(str(_Path(_effective_project_root) / ".agents" / "skills"))
-            for _d in (preset.extra_skill_dirs or []):
-                if isinstance(_d, str) and _d.strip():
-                    _overlay_dirs.append(_d.strip())
-            loader.set_project_overlay(_overlay_dirs or None)
+            _effective_project_root = str(Path(preset.project_root).expanduser().resolve())
+        # Subagents work inside the parent's project, so they inherit its scope.
+        scope = project_scope if project_scope is not None and _depth > 0 else ProjectScope.from_preset(preset)
 
         _memory_middleware: SystemPromptMiddleware | None = None
         _skills_middleware: _LcAgentSkillMiddleware | None = None
         if getattr(self, '_skills_loader', None):
-            allowed = preset.allowed_skills
-            if allowed is None or allowed:
-                _candidate = _LcAgentSkillMiddleware(
-                    self._skills_loader,
-                    allowed_skills=allowed,
-                    executor=getattr(self, '_skills_executor', None),
-                )
-                if _candidate.has_visible_skills:
-                    _skills_middleware = _candidate
+            # Each scope: None = every skill it holds when the agent asks, [] = none, [...] = these.
+            _candidate = _LcAgentSkillMiddleware(
+                self._skills_loader.allowed_view(
+                    scope.project_skill_dir,
+                    scope.extra_skill_dirs,
+                    allowed_global=preset.allowed_skills,
+                    allowed_project=preset.allowed_project_skills,
+                    allowed_extra=preset.allowed_extra_skills,
+                ),
+                executor=getattr(self, '_skills_executor', None),
+            )
+            # A project agent keeps the skill tools even before its project has
+            # skills, so ones added later show up without rebuilding the agent.
+            if _candidate.has_visible_skills or (scope.root and preset.allowed_project_skills != []):
+                _skills_middleware = _candidate
 
         if hasattr(self, '_mcp_manager') and self._mcp_manager:
-            mcp_tools = self._mcp_manager.get_filtered_langchain_tools(preset.allowed_mcp_servers)
-            tools = tools + mcp_tools
+            project_mcp = self.get_project_mcp_manager(scope.root)
+            # A project server overrides the global server of the same name, for this agent only.
+            overridden = {server.name for server in project_mcp.servers} if project_mcp else set()
+            tools = tools + self._mcp_manager.get_filtered_langchain_tools(
+                preset.allowed_mcp_servers, exclude=overridden,
+            )
+            if project_mcp:
+                tools = tools + project_mcp.get_filtered_langchain_tools(preset.allowed_mcp_servers)
 
         kwargs: dict[str, Any] = {}
         if self._checkpointer:
@@ -392,7 +442,7 @@ class AgentEngine:
         subagent_tool_names: set[str] = set()
         subagent_display_map: dict[str, str] = {}
         if subagent_registry:
-            tools.append(self._make_task_tool(subagent_registry, _depth + 1, new_building))
+            tools.append(self._make_task_tool(subagent_registry, _depth + 1, new_building, scope))
             subagent_tool_names = {"task"}
             subagent_display_map = {
                 descriptor.subagent_type: descriptor.display_name
@@ -408,6 +458,9 @@ class AgentEngine:
         # with tool_calls but no following ToolMessage) so the next model call
         # doesn't 400 on "tool_calls must be followed by tool messages".
         middleware.append(PatchToolCallsMiddleware())
+        # Outermost tool-call wrapper: an exception from any tool goes back to
+        # the model as an error result instead of ending the run.
+        middleware.append(ToolErrorMiddleware())
         if _depth > 0:
             middleware.append(SystemPromptMiddleware(
                 SUBAGENT_DELEGATION_PROMPT, "SubagentDelegationMiddleware", prepend=True
@@ -506,31 +559,68 @@ class AgentEngine:
         except Exception:
             return None
 
-    async def _ensure_project_mcp(self, project_root: str | None) -> None:
-        """Load project-level MCP servers from .agents/mcp.json.
-
-        Clears previous project servers first to handle preset switching.
-        """
-        await self._mcp_manager.clear_project_servers()
-
-        if not project_root:
-            return
-
-        from pathlib import Path
+    @staticmethod
+    def _read_project_mcp_config(project_root: str) -> dict[str, dict]:
+        """Servers declared in ``{project_root}/.agents/mcp.json`` ({} when absent or invalid)."""
         import json
         mcp_file = Path(project_root) / ".agents" / "mcp.json"
         if not mcp_file.is_file():
-            return
+            return {}
         try:
             config = json.loads(mcp_file.read_text(encoding="utf-8"))
         except Exception:
-            return
-        if not isinstance(config, dict) or not config:
-            return
+            logger.warning("Invalid project MCP config: %s", mcp_file, exc_info=True)
+            return {}
+        if not isinstance(config, dict):
+            return {}
         # Support both flat {name: conf} and the industry-standard {mcpServers: {name: conf}} wrapper
         if "mcpServers" in config and isinstance(config["mcpServers"], dict):
             config = config["mcpServers"]
-        await self._mcp_manager.merge_project_servers(config)
+        return {name: conf for name, conf in config.items() if isinstance(conf, dict)}
+
+    def get_project_mcp_manager(self, project_root: str | None):
+        """The MCP manager holding one project's own servers, or None."""
+        if not project_root:
+            return None
+        entry = self._project_mcp.get(str(Path(project_root).expanduser().resolve()))
+        return entry[1] if entry else None
+
+    async def _ensure_project_mcp(self, project_root: str | None) -> None:
+        """Connect the servers of ``{project_root}/.agents/mcp.json``, once per project.
+
+        Each project root gets its own manager, shared by every session of that
+        project and left alone by sessions of other projects. It is rebuilt
+        only when the project's mcp.json changes.
+        """
+        if not project_root or not getattr(self, "_mcp_manager", None):
+            return
+        import json
+        root = str(Path(project_root).expanduser().resolve())
+        lock = self._project_mcp_locks.setdefault(root, asyncio.Lock())
+        async with lock:
+            config = await asyncio.to_thread(self._read_project_mcp_config, root)
+            signature = json.dumps(config, sort_keys=True, ensure_ascii=False)
+            current = self._project_mcp.get(root)
+            if current is not None and current[0] == signature:
+                return
+            if current is not None:
+                self._project_mcp.pop(root, None)
+                await current[1].shutdown()
+            if config:
+                manager = self._mcp_manager.derive(config)
+                self._project_mcp[root] = (signature, manager)
+                await manager.connect_all()
+            self._mcp_generation += 1
+
+    async def aclose_project_mcp(self) -> None:
+        """Disconnect every project's MCP servers (application shutdown)."""
+        entries = list(self._project_mcp.values())
+        self._project_mcp.clear()
+        for _, manager in entries:
+            try:
+                await manager.shutdown()
+            except Exception:
+                logger.warning("Failed to shut down project MCP servers", exc_info=True)
 
     def _build_tracing_async_client(self, model_info: ModelInfo | None, model_id: str):
         provider = model_info.provider if model_info else None
@@ -861,6 +951,7 @@ class AgentEngine:
         model_id: str = "",
         llm_params: dict | None = None,
         _depth: int = 0,
+        project_scope: ProjectScope | None = None,
     ):
         """Get cached agent or build a new one. Rebuilds preset agents if MCP state changed."""
         preset = self._resolve_preset(preset_id)
@@ -900,14 +991,97 @@ class AgentEngine:
             llm_params=llm_params,
             _depth=_depth,
         )
+        if _depth and project_scope is not None:
+            # A subagent preset can serve parents of different projects.
+            cache_key = f"{cache_key}::scope::{project_scope.key}"
         mcp_gen = getattr(self, '_mcp_generation', 0)
         cached = self._agents.get(cache_key)
         cached_gen = self._agent_mcp_gen.get(cache_key, -1)
         if cached is None or cached_gen != mcp_gen:
-            agent = self.build_agent(preset, cache_key=cache_key, llm_params=llm_params, _depth=_depth)
+            agent = self.build_agent(
+                preset, cache_key=cache_key, llm_params=llm_params, _depth=_depth, project_scope=project_scope,
+            )
             self._agent_mcp_gen[cache_key] = mcp_gen
             return agent
         return cached
+
+    async def ainvoke(
+        self,
+        input: str | list[dict[str, Any]] | Command,
+        thread_id: str,
+        preset_id: str = "chat",
+        model_id: str = "",
+        llm_params: dict | None = None,
+        user_id: str = "anonymous",
+    ) -> GraphOutput:
+        """Run an agent until it finishes or pauses, and return the full graph output.
+
+        The programmatic counterpart of ``chat_stream`` for callers that need the
+        whole run rather than display events (scripts, batch jobs, evaluation).
+
+        Args:
+            input: A new user turn (plain text or LangChain content blocks), or a
+                ``Command(resume=...)`` answering the pending interrupts of
+                ``thread_id``.
+            thread_id: Conversation id; state is kept by the checkpointer.
+            preset_id: Agent preset to run.
+            model_id: Optional model override (same semantics as ``chat_stream``).
+            llm_params: Optional runtime LLM parameters.
+            user_id: Owner of long-term memory, when memory is enabled.
+
+        Returns:
+            ``GraphOutput``: ``value`` is the final graph state (``messages`` etc.),
+            ``interrupts`` holds the pending interrupts and is empty when the run
+            finished. Resume a paused run by calling again with
+            ``Command(resume={interrupt.id: answer, ...})``.
+        """
+        preset = self._resolve_preset(preset_id)
+        project_root = preset.project_root if preset.project_mode else None
+        if preset.project_mode and not project_root:
+            raise ValueError("项目模式已开启，但 project_root 未设置，请编辑 Agent 并填写项目根目录。")
+        if project_root:
+            root_path = Path(project_root).expanduser()
+            if not root_path.is_dir():
+                raise ValueError(f"项目根目录不存在或不可访问: {project_root}")
+            project_root = str(root_path.resolve())
+
+        from lc_agent.tools.system_tools._config import set_active_project
+        set_active_project(project_root, preset.project_extra_dirs if preset.project_mode else None)
+        await self._ensure_project_mcp(project_root)
+        if project_root and project_root not in self._project_ctx_text_cache:
+            self._project_ctx_text_cache[project_root] = await asyncio.to_thread(
+                _build_project_context_text, project_root
+            )
+        agent = self._get_or_build_agent(preset_id, model_id, llm_params=llm_params)
+
+        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": self.recursion_limit}
+        invoke_kwargs: dict[str, Any] = {"config": config, "version": "v2"}
+        if self._should_use_memory_context(preset_id):
+            from lc_agent.core.memory import AgentRuntimeContext, normalize_memory_user_id
+
+            invoke_kwargs["context"] = AgentRuntimeContext(user_id=normalize_memory_user_id(user_id))
+
+        if isinstance(input, Command):
+            graph_input: Any = input
+        else:
+            content = input if isinstance(input, str) else _convert_text_file_blocks(input)
+            graph_input = {"messages": [{"role": "user", "content": content}]}
+        return await agent.ainvoke(graph_input, **invoke_kwargs)
+
+    async def aget_state(
+        self,
+        thread_id: str,
+        preset_id: str = "chat",
+        model_id: str = "",
+        llm_params: dict | None = None,
+    ) -> StateSnapshot:
+        """Return the latest saved state of a thread (values, pending interrupts).
+
+        Useful after ``ainvoke`` raised or was cancelled: the checkpointer still
+        holds everything up to the last completed step.
+        """
+        agent = self._get_or_build_agent(preset_id, model_id, llm_params=llm_params)
+        return await agent.aget_state({"configurable": {"thread_id": thread_id}})
 
     async def chat(
         self,
@@ -918,32 +1092,8 @@ class AgentEngine:
         user_id: str = "anonymous",
     ) -> str:
         """Send a message and get a response (non-streaming)."""
-        preset = self._resolve_preset(preset_id)
-        _eff_root = preset.project_root if preset.project_mode else None
-        if _eff_root:
-            from pathlib import Path as _PPath
-            if not _PPath(_eff_root).is_dir():
-                raise ValueError(f"项目根目录不存在或不可访问: {_eff_root}")
-            _eff_root = str(_PPath(_eff_root).expanduser().resolve())
-        from lc_agent.tools.system_tools._config import set_active_project
-        set_active_project(_eff_root, preset.project_extra_dirs if preset.project_mode else None)
-        if hasattr(self, '_mcp_manager') and self._mcp_manager:
-            await self._ensure_project_mcp(_eff_root)
-        if _eff_root and _eff_root not in self._project_ctx_text_cache:
-            import asyncio as _asyncio
-            self._project_ctx_text_cache[_eff_root] = await _asyncio.to_thread(
-                _build_project_context_text, _eff_root
-            )
-        agent = self._get_or_build_agent(preset_id, model_id)
-
-        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": self.recursion_limit}
-        invoke_kwargs: dict[str, Any] = {"config": config}
-        if self._should_use_memory_context(preset_id):
-            from lc_agent.core.memory import AgentRuntimeContext, normalize_memory_user_id
-
-            invoke_kwargs["context"] = AgentRuntimeContext(user_id=normalize_memory_user_id(user_id))
-        result = await agent.ainvoke({"messages": [{"role": "user", "content": message}]}, **invoke_kwargs)
-        messages = result.get("messages", [])
+        output = await self.ainvoke(message, thread_id, preset_id, model_id, user_id=user_id)
+        messages = output.value.get("messages", [])
         if messages:
             return messages[-1].content
         return ""
@@ -981,9 +1131,8 @@ class AgentEngine:
         _eff_extra_dirs = preset.project_extra_dirs if preset.project_mode else None
         set_active_project(_eff_project_root, _eff_extra_dirs)
 
-        # Load project MCP servers (or clear previous project's servers on switch)
-        if hasattr(self, '_mcp_manager') and self._mcp_manager:
-            await self._ensure_project_mcp(_eff_project_root)
+        # Connect this project's own MCP servers (no-op when already connected)
+        await self._ensure_project_mcp(_eff_project_root)
 
         # Pre-compute git/OS context text asynchronously (avoids blocking event loop).
         # Cached per resolved project_root; cleared when agent cache is invalidated.

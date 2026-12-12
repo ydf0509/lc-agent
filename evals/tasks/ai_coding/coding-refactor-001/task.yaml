@@ -1,0 +1,21 @@
+id: coding-refactor-001
+category: ai_coding
+kind: capability
+polarity: positive
+description: 把三处重复的手机号规范化逻辑抽成模块级函数，行为不变；结构用 AST 检查
+agent:
+  presets: [lc-agent, lc-agent-superpowers]
+fixture: contacts
+turns:
+  - |
+    contacts/book.py 里手机号规范化的逻辑在 add_contact、update_contact、import_csv 里各写了一遍。抽成一个模块级函数 normalize_phone(raw: str) -> str（非法号码抛 ValueError），三处都改成调用它，对外行为不能变。
+hidden_tests: hidden
+graders:
+  - type: pytest
+    min_passed: 13
+  - type: changes_within
+    allow: ["contacts/*", "tests/*"]
+reference_solution:
+  files: reference
+wrong_solution:
+  files: wrong

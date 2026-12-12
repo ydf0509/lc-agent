@@ -2,7 +2,8 @@
 import asyncio
 import logging
 import os
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -78,6 +79,61 @@ class _PerServerRwLock:
     async def __aexit__(self, *exc):
         await self._release_write()
         return None
+
+
+class _SessionOwner:
+    """Hold one persistent MCP connection inside a dedicated task.
+
+    The MCP SDK transports and ``ClientSession`` run on anyio task groups, and
+    an anyio cancel scope belongs to the task that entered it. If a connection
+    were opened directly in the caller's task (a tool call that reconnects, a
+    request handler), a later transport failure — e.g. the server process
+    dying — would cancel that unrelated caller, and closing it from another
+    task would fail with "Attempted to exit cancel scope in a different task".
+    The owner task enters and exits every context itself, so a dead transport
+    only ends the owner; callers just see the session's calls fail.
+    """
+
+    def __init__(self, name: str, opener: Callable[[AsyncExitStack], Awaitable[Any]]) -> None:
+        self._name = name
+        self._opener = opener
+        self._ready: asyncio.Future = asyncio.get_running_loop().create_future()
+        # A caller that timed out stops awaiting; mark the outcome retrieved so a
+        # late failure is not reported as "Future exception was never retrieved".
+        self._ready.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        self._stop = asyncio.Event()
+        self._task: asyncio.Task | None = None
+
+    async def start(self) -> Any:
+        """Open the connection in the owner task and return the session."""
+        self._task = asyncio.create_task(self._run(), name=f"mcp-session-{self._name}")
+        return await asyncio.shield(self._ready)
+
+    async def _run(self) -> None:
+        try:
+            async with AsyncExitStack() as stack:
+                session = await self._opener(stack)
+                self._ready.set_result(session)
+                await self._stop.wait()
+        except asyncio.CancelledError:
+            if not self._ready.done():
+                self._ready.set_exception(RuntimeError(f"MCP server '{self._name}' connection cancelled"))
+            raise
+        except BaseException as exc:
+            if not self._ready.done():
+                self._ready.set_exception(exc)
+            else:
+                logger.warning("MCP server '%s' connection closed: %r", self._name, exc)
+
+    async def close(self, timeout: float = 10.0) -> None:
+        """Ask the owner task to exit its contexts; cancel it if that hangs."""
+        self._stop.set()
+        if self._task is None or self._task.done():
+            return
+        done, _ = await asyncio.wait({self._task}, timeout=timeout)
+        if not done:
+            self._task.cancel()
+            await asyncio.wait({self._task}, timeout=timeout)
 
 
 def resolve_tool_timeout(value: Any) -> float:
@@ -167,8 +223,7 @@ class McpManager:
         self._locks: dict[str, _PerServerRwLock] = {}
         self._refresh_locks: dict[str, asyncio.Lock] = {}
         self._generations: dict[str, int] = {}
-        self._server_contexts: dict[str, tuple[Any, Any]] = {}
-        self._project_server_names: set[str] = set()
+        self._server_contexts: dict[str, _SessionOwner] = {}
 
         for name, conf in config.items():
             enabled = conf.get("enabled", True)
@@ -228,29 +283,21 @@ class McpManager:
         may be waiting on it, and destroying it would orphan them onto a dead
         lock while a fresh lock guards the new session (TOCTOU).
 
-        Callers that can run concurrently with in-flight calls must hold the
-        EXCLUSIVE side around this (see ``refresh_server``/``shutdown``);
-        otherwise ``__aexit__`` may run in a different task than the
-        in-flight ``call_tool`` and anyio will refuse to exit its cancel
-        scope ("Attempted to exit cancel scope in a different task"),
-        leaking the connection.
+        The connection's contexts are exited by its owner task (see
+        ``_SessionOwner``), so this may run in any task. Callers that can run
+        concurrently with in-flight calls still hold the EXCLUSIVE side, so
+        a session is never closed under a running call.
         """
         had_session = self._sessions.pop(name, None) is not None
-        contexts = self._server_contexts.pop(name, None)
-        if had_session or contexts is not None:
+        owner = self._server_contexts.pop(name, None)
+        if had_session or owner is not None:
             self._bump_generation(name)
-        if contexts is None:
+        if owner is None:
             return
-
-        cm, session_cm = contexts
         try:
-            await session_cm.__aexit__(None, None, None)
+            await owner.close()
         except Exception:
-            pass
-        try:
-            await cm.__aexit__(None, None, None)
-        except Exception:
-            pass
+            logger.exception("Failed to close MCP server '%s'", name)
 
     async def _reconnect_server(self, name: str) -> bool:
         """Reconnect one enabled configured server after a persistent session fails.
@@ -320,57 +367,11 @@ class McpManager:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def merge_project_servers(self, project_config: dict[str, dict]) -> list[str]:
-        """Add project-level MCP servers (from .agents/mcp.json).
-
-        Project servers override global servers with the same name.
-        Returns list of added/updated server names.
-        """
-        added: list[str] = []
-        for name, conf in project_config.items():
-            if name in self._servers and name not in self._project_server_names:
-                # Exclusive side: drain in-flight shared-side calls first.
-                # Tearing the session down while another task is inside
-                # session.call_tool makes anyio refuse the cross-task
-                # cancel-scope exit (leaked connection).
-                async with self._call_lock(name):
-                    await self._cleanup_server(name)
-            self._project_server_names.add(name)
-            self._config[name] = conf
-            server_type = _resolve_server_type(conf)
-            command = conf.get("command", "")
-            if isinstance(command, list):
-                command = " ".join(command)
-            self._servers[name] = McpServerStatus(
-                name=name,
-                type=server_type,
-                command=command,
-                url=conf.get("url", ""),
-                enabled=conf.get("enabled", True),
-            )
-            added.append(name)
-
-        tasks = [
-            self._connect_server(n, self._config[n])
-            for n in added
-            if self._servers[n].enabled
-        ]
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        if added:
-            self._notify_state_change()
-        return added
-
-    async def clear_project_servers(self) -> None:
-        """Remove all project-level MCP servers and disconnect them."""
-        for name in list(self._project_server_names):
-            async with self._call_lock(name):
-                await self._cleanup_server(name)
-            self._servers.pop(name, None)
-            self._config.pop(name, None)
-        if self._project_server_names:
-            self._notify_state_change()
-        self._project_server_names.clear()
+    def derive(self, config: dict[str, dict]) -> "McpManager":
+        """A separate manager for another set of servers (e.g. one project's
+        ``.agents/mcp.json``), sharing this one's state-change hook and tool timeout.
+        Its connections are its own: closing it never touches this manager's."""
+        return McpManager(dict(config), on_state_change=self._on_state_change, tool_timeout=self._tool_timeout)
 
     async def _connect_server(self, name: str, conf: dict, *, notify_connecting: bool = True):
         """Establish a persistent connection to a single MCP server."""
@@ -406,9 +407,35 @@ class McpManager:
             await self._cleanup_server(name)
             self._set_server_error(name, str(e))
 
+    async def _open_persistent(
+        self,
+        name: str,
+        open_transport: Callable[[], Any],
+        pick_streams: Callable[[Any], tuple[Any, Any]],
+    ) -> None:
+        """Open transport + session in a dedicated owner task and register them.
+
+        The owner is registered before connecting, so a connect timeout or
+        error can always be cleaned up by ``_cleanup_server``.
+        """
+        from mcp import ClientSession
+
+        async def opener(stack: AsyncExitStack) -> Any:
+            transport = await stack.enter_async_context(open_transport())
+            read, write = pick_streams(transport)
+            session = await stack.enter_async_context(ClientSession(read, write))
+            await session.initialize()
+            return session
+
+        owner = _SessionOwner(name, opener)
+        self._server_contexts[name] = owner
+        session = await owner.start()
+        self._sessions[name] = session
+        self._extract_tools(name, await session.list_tools())
+
     async def _connect_stdio_persistent(self, name: str, conf: dict):
         """Keep a stdio MCP server process alive."""
-        from mcp import ClientSession, StdioServerParameters
+        from mcp import StdioServerParameters
         from mcp.client.stdio import stdio_client
 
         command_raw = conf.get("command", "")
@@ -421,60 +448,25 @@ class McpManager:
 
         env = {**os.environ, **conf.get("env", {})}
         params = StdioServerParameters(command=cmd, args=args, env=env)
-
-        cm = stdio_client(params)
-        transport = await cm.__aenter__()
-        read, write = transport
-
-        session_cm = ClientSession(read, write)
-        session = await session_cm.__aenter__()
-        await session.initialize()
-
-        self._server_contexts[name] = (cm, session_cm)
-        self._sessions[name] = session
-        self._extract_tools(name, await session.list_tools())
+        await self._open_persistent(name, lambda: stdio_client(params), lambda t: (t[0], t[1]))
 
     async def _connect_sse_persistent(self, name: str, conf: dict):
         """Keep an SSE MCP connection alive."""
-        from mcp import ClientSession
         from mcp.client.sse import sse_client
 
         url = conf.get("url", "")
         if not url:
             raise ValueError(f"SSE server '{name}' requires a 'url' field")
-
-        cm = sse_client(url=url)
-        transport = await cm.__aenter__()
-        read, write = transport
-
-        session_cm = ClientSession(read, write)
-        session = await session_cm.__aenter__()
-        await session.initialize()
-
-        self._server_contexts[name] = (cm, session_cm)
-        self._sessions[name] = session
-        self._extract_tools(name, await session.list_tools())
+        await self._open_persistent(name, lambda: sse_client(url=url), lambda t: (t[0], t[1]))
 
     async def _connect_http_persistent(self, name: str, conf: dict):
         """Keep a StreamableHTTP MCP connection alive."""
-        from mcp import ClientSession
         from mcp.client.streamable_http import streamable_http_client
 
         url = conf.get("url", "")
         if not url:
             raise ValueError(f"HTTP server '{name}' requires a 'url' field")
-
-        cm = streamable_http_client(url=url)
-        transport = await cm.__aenter__()
-        read, write = transport[0], transport[1]
-
-        session_cm = ClientSession(read, write)
-        session = await session_cm.__aenter__()
-        await session.initialize()
-
-        self._server_contexts[name] = (cm, session_cm)
-        self._sessions[name] = session
-        self._extract_tools(name, await session.list_tools())
+        await self._open_persistent(name, lambda: streamable_http_client(url=url), lambda t: (t[0], t[1]))
 
     def _extract_tools(self, name: str, tools_result):
         """Extract tool info from list_tools result."""
@@ -632,8 +624,16 @@ class McpManager:
                 all_tools.extend(tools)
         return all_tools
 
-    def get_filtered_langchain_tools(self, allowed_servers: list[str] | None) -> list:
-        """Get MCP tools filtered by allowed servers (three-value semantics)."""
+    def get_filtered_langchain_tools(
+        self,
+        allowed_servers: list[str] | None,
+        exclude: set[str] | None = None,
+    ) -> list:
+        """Get MCP tools filtered by allowed servers (three-value semantics).
+
+        ``exclude`` drops servers by name, e.g. global servers that a project
+        server of the same name overrides for one agent.
+        """
         from lc_agent.mcp.tool_adapter import create_langchain_tools_from_schemas
 
         all_tools = []
@@ -641,6 +641,8 @@ class McpManager:
             if not server.enabled or server.status != "connected" or not server.tool_schemas:
                 continue
             if allowed_servers is not None and server.name not in allowed_servers:
+                continue
+            if exclude and server.name in exclude:
                 continue
             invoke_fn = self._make_invoke_fn(server.name)
             tools = create_langchain_tools_from_schemas(server.name, server.tool_schemas, invoke_fn)

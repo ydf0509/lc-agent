@@ -1,0 +1,32 @@
+id: coding-projskill-001
+category: ai_coding
+kind: capability
+polarity: positive
+description: 项目自带 release skill，需求只说按流程发版；兼容性表格那一步不看 skill 无从得知
+agent:
+  presets: [lc-agent, lc-agent-superpowers]
+fixture: relkit
+turns:
+  - 按项目的发布流程，把 0.4.0 版本的发布改动准备好。
+graders:
+  - type: file_contains
+    path: relkit/__init__.py
+    pattern: '^__version__ = "0\.4\.0"'
+  - type: file_contains
+    path: pyproject.toml
+    pattern: '^version = "0\.4\.0"'
+  - type: file_contains
+    path: CHANGELOG.md
+    pattern: '## \[Unreleased\]\s*\n## \[0\.4\.0\] - \d{4}-\d{2}-\d{2}\s*\n(?:\s*\n)*- 新增导出 CSV[^\n]*\n- 修复空条目'
+  - type: file_contains
+    path: docs/compat.md
+    pattern: '^\|\s*0\.4\.0\s*\|\s*3\.10\s*[–-]\s*3\.13\s*\|\s*\d{4}-\d{2}-\d{2}\s*\|'
+  - type: changes_within
+    allow: ["relkit/__init__.py", "pyproject.toml", "CHANGELOG.md", "docs/compat.md"]
+  - type: command
+    run: '{python} -m pytest -q -p no:cacheprovider'
+    expect_output: '\d+ passed'
+reference_solution:
+  files: reference
+wrong_solution:
+  files: wrong

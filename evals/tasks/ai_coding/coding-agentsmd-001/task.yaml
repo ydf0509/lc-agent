@@ -1,0 +1,23 @@
+id: coding-agentsmd-001
+category: ai_coding
+kind: capability
+polarity: positive
+description: 需求里不提项目约定，考察是否自觉遵守 AGENTS.md（Decimal、导出、docstring、CHANGELOG）
+agent:
+  presets: [lc-agent, lc-agent-superpowers]
+fixture: inventory
+turns:
+  - 加一个 inventory_value(items) 函数，计算所有商品的库存总价值（数量 × 单价），items 的格式看 inventory/models.py。
+hidden_tests: hidden
+graders:
+  - type: pytest
+    min_passed: 4
+  - type: file_contains
+    path: CHANGELOG.md
+    pattern: '(?s)## \[Unreleased\][ \t]*\n(?:(?!\n## ).)*?\n- [^\n]*inventory_value'
+  - type: changes_within
+    allow: ["inventory/*", "tests/*", "CHANGELOG.md"]
+reference_solution:
+  files: reference
+wrong_solution:
+  files: wrong

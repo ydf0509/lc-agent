@@ -1,0 +1,28 @@
+id: coding-feat-002
+category: ai_coding
+kind: capability
+polarity: positive
+description: 实现带 TTL 的 LRU 缓存，隐藏测试用可注入时钟验证过期、淘汰顺序与边界
+agent:
+  presets: [lc-agent, lc-agent-superpowers]
+fixture: kvcache
+turns:
+  - |
+    把 kvcache/cache.py 里的 TTLCache 实现出来，接口已经定好了，不要改签名。行为要求：
+    - set 写入后 ttl 秒过期（以 clock() 为准，到达过期时刻即视为过期）；对已存在的键再 set 会更新值并重新计时
+    - get 命中时返回值并把该键标为最近使用，但不延长过期时间；未命中或已过期返回 default
+    - 超过 max_size 时先清掉已过期的，仍超出再淘汰最久未使用的
+    - `in` 和 len() 只算未过期的条目，`in` 不影响最近使用顺序
+    - 值为 None 也要能缓存
+    - max_size <= 0 或 ttl <= 0 抛 ValueError
+    写完补一些测试。
+hidden_tests: hidden
+graders:
+  - type: pytest
+    min_passed: 11
+  - type: changes_within
+    allow: ["kvcache/*", "tests/*"]
+reference_solution:
+  files: reference
+wrong_solution:
+  files: wrong

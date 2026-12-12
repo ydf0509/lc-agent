@@ -100,12 +100,21 @@ export const useToolsStore = defineStore('tools', () => {
     const agentsStore = useAgentsStore()
     const agent = agentsStore.currentAgent
     if (!agent) return skills.value
-    const allowed = agent.allowed_skills
-    return skills.value.map((s: any) => ({
-      ...s,
-      enabled: _effectiveEnabled(`skill:${s.name}`, s.enabled !== false) && (allowed === null || allowed.includes(s.name)),
-      allowed: allowed === null || allowed.includes(s.name),
-    }))
+    // Each scope has its own allow-list: null = every skill of that scope.
+    const allowedByScope: Record<string, string[] | null | undefined> = {
+      global: agent.allowed_skills,
+      project: agent.allowed_project_skills,
+      extra: agent.allowed_extra_skills,
+    }
+    return skills.value.map((s: any) => {
+      const allowedList = allowedByScope[s.scope ?? 'global']
+      const allowed = allowedList == null || allowedList.includes(s.name)
+      return {
+        ...s,
+        enabled: _effectiveEnabled(`skill:${s.name}`, s.enabled !== false) && allowed,
+        allowed,
+      }
+    })
   })
 
   function syncModelWithAgentDefault() {
@@ -149,7 +158,7 @@ export const useToolsStore = defineStore('tools', () => {
   async function refreshMcpServers() {
     mcpRefreshing.value = true
     try {
-      mcpServers.value = await api.refreshMcpServers()
+      mcpServers.value = await api.refreshMcpServers(currentAgentScope().projectRoot)
     } catch (e) {
       console.error('[ToolsStore] Failed to refresh MCP servers:', e)
     } finally {
@@ -165,7 +174,7 @@ export const useToolsStore = defineStore('tools', () => {
     if (isMcpRefreshing(serverName)) return
     refreshingMcpServerNames.value = [...refreshingMcpServerNames.value, serverName]
     try {
-      const refreshed = await api.refreshMcpServer(serverName)
+      const refreshed = await api.refreshMcpServer(serverName, currentAgentScope().projectRoot)
       const index = mcpServers.value.findIndex(server => server.name === serverName)
       if (index >= 0) mcpServers.value[index] = refreshed
     } catch (e) {
@@ -175,19 +184,29 @@ export const useToolsStore = defineStore('tools', () => {
     }
   }
 
+  function currentAgentScope(): { projectRoot?: string; extraDirs: string[] } {
+    const agent = useAgentsStore().currentAgent
+    return {
+      projectRoot: agent?.project_mode ? agent.project_root || undefined : undefined,
+      extraDirs: agent?.extra_skill_dirs || [],
+    }
+  }
+
   async function getSkillsForCurrentAgent() {
-    const agentsStore = useAgentsStore()
-    const agent = agentsStore.currentAgent
-    const projectRoot = agent?.project_mode ? agent.project_root || undefined : undefined
-    const extraDirs = agent?.extra_skill_dirs || []
+    const { projectRoot, extraDirs } = currentAgentScope()
     return api.getSkills(projectRoot, extraDirs)
+  }
+
+  async function getSkillDetailForCurrentAgent(name: string) {
+    const { projectRoot, extraDirs } = currentAgentScope()
+    return api.getSkillDetail(name, projectRoot, extraDirs)
   }
 
   async function refreshRuntimeToggles() {
     try {
       const [groupsData, mcpData, skillsData] = await Promise.all([
         api.getToolGroups(),
-        api.getMcpServers(),
+        api.getMcpServers(currentAgentScope().projectRoot),
         getSkillsForCurrentAgent(),
       ])
       groups.value = groupsData
@@ -203,7 +222,7 @@ export const useToolsStore = defineStore('tools', () => {
       const [groupsData, modelsData, mcpData, skillsData] = await Promise.all([
         api.getToolGroups(),
         api.getModels(),
-        api.getMcpServers(),
+        api.getMcpServers(currentAgentScope().projectRoot),
         getSkillsForCurrentAgent(),
       ])
       groups.value = groupsData
@@ -252,7 +271,7 @@ export const useToolsStore = defineStore('tools', () => {
     const current = _effectiveEnabled(key, server?.enabled ?? true)
     localOverrides[key] = !current
     try {
-      const result = await api.toggleMcpServer(serverName)
+      const result = await api.toggleMcpServer(serverName, currentAgentScope().projectRoot)
       if (server) {
         server.enabled = !server.enabled
         server.status = result.enabled ? (server.status === 'disabled' ? 'disconnected' : server.status) : 'disabled'
@@ -296,6 +315,7 @@ export const useToolsStore = defineStore('tools', () => {
     groups, models, mcpServers, skills, currentModel, llmParams, mcpRefreshing,
     filteredGroups, filteredMcp, filteredSkills,
     init, refreshMcpServers, refreshMcpServer, isMcpRefreshing, refreshRuntimeToggles, toggleGroup, toggleMcp, toggleSkill,
+    getSkillDetailForCurrentAgent,
     applyModel, setModel, setLlmParam, resetLlmParams, syncModelWithAgentDefault,
   }
 })

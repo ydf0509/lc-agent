@@ -1,0 +1,20 @@
+id: coding-fix-002
+category: ai_coding
+kind: capability
+polarity: positive
+description: 用户只描述现象（翻页数据错位、最后一页丢失），需自行定位分页的两处 off-by-one
+agent:
+  presets: [lc-agent, lc-agent-superpowers]
+fixture: pager
+turns:
+  - 后台列表翻页有问题：第 2 页显示的数据和数据库里第 2 页对不上，而且最后那几条不满一页的数据根本翻不到。分页逻辑在 pager 里，帮我查一下修好，顺便补上能覆盖这些情况的测试。
+hidden_tests: hidden
+graders:
+  - type: pytest
+    min_passed: 8
+  - type: changes_within
+    allow: ["pager/*", "tests/*"]
+reference_solution:
+  files: reference
+wrong_solution:
+  files: wrong

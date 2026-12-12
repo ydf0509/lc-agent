@@ -1,0 +1,26 @@
+# 被测应用：lc-agent-bfzs。装配方式与 bfzs/main.py 一致，数据与副作用全部隔离到临时目录。
+name: bfzs
+app_dir: D:/codes/lc-agent-bfzs
+config: config.jsonc
+preload_modules:
+  - my_load_config
+  - bfzs.tools.data_tools
+code_agents:
+  - name: research_assistant
+    graph: bfzs.agents.research_agent:build_research_agent
+    description: 研究助手：擅长多步骤信息收集、整理和分析
+  - name: nbrag_graph_agent
+    graph_factory: bfzs.agents.nbrag_graph_agent:build_nbrag_graph_agent
+    display_name: Nbrag 代码方式创建的智能体
+    description: 基于完整会话历史进行多轮知识检索、扩读和回答的 Nbrag 智能体
+# 只复制、只读，评测写入的是副本
+data_db: bfzs_data.db
+permissions: permissions.jsonc
+# 会把调用转发给正在运行的 bfzs 服务，绕过隔离，评测时摘除
+removed_mcp_servers:
+  - lcagent_as_mcp
+# 评测前后比对这些仓库，有变化则本次运行作废
+guard_dirs:
+  - D:/codes/lc-agent
+  - D:/codes/lc-agent-bfzs
+  - D:/codes/funboost

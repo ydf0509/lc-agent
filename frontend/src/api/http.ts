@@ -109,6 +109,19 @@ export async function fetchApi<T>(path: string, options?: RequestInit): Promise<
   return response.json()
 }
 
+function projectQuery(projectRoot?: string): string {
+  return projectRoot ? `?project_root=${encodeURIComponent(projectRoot)}` : ''
+}
+
+function skillScopeQuery(projectRoot?: string, extraDirs?: string[]): string {
+  const params: string[] = []
+  if (projectRoot) params.push(`project_root=${encodeURIComponent(projectRoot)}`)
+  for (const d of extraDirs || []) {
+    if (d && d.trim()) params.push(`extra_dirs=${encodeURIComponent(d.trim())}`)
+  }
+  return params.length > 0 ? `?${params.join('&')}` : ''
+}
+
 export const api = {
   health: () => fetchApi<{ status: string; version: string; app_name?: string; config_loaded: boolean }>('/health'),
 
@@ -133,10 +146,10 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ keep: keep ?? '' }) },
     ),
 
-  getMcpServers: () => fetchApi<any[]>('/mcp'),
-  refreshMcpServers: () => fetchApi<any[]>('/mcp/refresh', { method: 'POST' }),
-  refreshMcpServer: (name: string) => fetchApi<any>(`/mcp/${name}/refresh`, { method: 'POST' }),
-  toggleMcpServer: (name: string) => fetchApi<{ name: string; enabled: boolean }>(`/mcp/${name}/toggle`, { method: 'POST' }),
+  getMcpServers: (projectRoot?: string) => fetchApi<any[]>(`/mcp${projectQuery(projectRoot)}`),
+  refreshMcpServers: (projectRoot?: string) => fetchApi<any[]>(`/mcp/refresh${projectQuery(projectRoot)}`, { method: 'POST' }),
+  refreshMcpServer: (name: string, projectRoot?: string) => fetchApi<any>(`/mcp/${name}/refresh${projectQuery(projectRoot)}`, { method: 'POST' }),
+  toggleMcpServer: (name: string, projectRoot?: string) => fetchApi<{ name: string; enabled: boolean }>(`/mcp/${name}/toggle${projectQuery(projectRoot)}`, { method: 'POST' }),
 
   // 项目模式文件树：一次列一层目录
   getProjectTree: (agentId: string, path: string = '') =>
@@ -254,16 +267,10 @@ export const api = {
       truncated?: boolean
       error?: string
     }>(`/tools/project/search?agent_id=${encodeURIComponent(agentId)}&q=${encodeURIComponent(q)}`),
-  getSkills: (projectRoot?: string, extraDirs?: string[]) => {
-    const params: string[] = []
-    if (projectRoot) params.push(`project_root=${encodeURIComponent(projectRoot)}`)
-    for (const d of extraDirs || []) {
-      if (d && d.trim()) params.push(`extra_dirs=${encodeURIComponent(d.trim())}`)
-    }
-    const qs = params.length > 0 ? `?${params.join('&')}` : ''
-    return fetchApi<any[]>(`/skills${qs}`)
-  },
-  getSkillDetail: (name: string) => fetchApi<any>(`/skills/${name}`),
+  getSkills: (projectRoot?: string, extraDirs?: string[]) =>
+    fetchApi<any[]>(`/skills${skillScopeQuery(projectRoot, extraDirs)}`),
+  getSkillDetail: (name: string, projectRoot?: string, extraDirs?: string[]) =>
+    fetchApi<any>(`/skills/${name}${skillScopeQuery(projectRoot, extraDirs)}`),
   toggleSkill: (name: string) => fetchApi<{ name: string; enabled: boolean }>(`/skills/${name}/toggle`, { method: 'POST' }),
 
   getAgents: () => fetchApi<any[]>('/agents'),

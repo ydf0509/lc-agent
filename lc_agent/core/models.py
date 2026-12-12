@@ -42,7 +42,10 @@ class AgentPreset(BaseModel):
 
     allowed_tool_groups: list[str] | None = None
     allowed_mcp_servers: list[str] | None = None
-    allowed_skills: list[str] | None = None
+    # Skills per scope: None = all (resolved at run time), [] = none, [...] = these names.
+    allowed_skills: list[str] | None = None  # global skills
+    allowed_project_skills: list[str] | None = None  # {project_root}/.agents/skills
+    allowed_extra_skills: list[str] | None = None  # extra_skill_dirs
 
     llm_params: dict | None = None
 

@@ -113,6 +113,8 @@ class AgentPresetDB(SQLModel, table=True):
     allowed_tool_groups: list[str] | None = Field(default=None, sa_column=Column(JSON))
     allowed_mcp_servers: list[str] | None = Field(default=None, sa_column=Column(JSON))
     allowed_skills: list[str] | None = Field(default=None, sa_column=Column(JSON))
+    allowed_project_skills: list[str] | None = Field(default=None, sa_column=Column(JSON))
+    allowed_extra_skills: list[str] | None = Field(default=None, sa_column=Column(JSON))
     subagents: list[dict[str, Any]] | None = Field(default=None, sa_column=Column(JSON))
     enable_general_purpose_subagent: bool = Field(
         default=False,

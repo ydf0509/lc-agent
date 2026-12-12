@@ -1,0 +1,24 @@
+id: coding-feat-001
+category: ai_coding
+kind: capability
+polarity: positive
+description: 按需求实现新函数 parse_duration，隐藏测试覆盖格式、非法输入与往返一致性
+agent:
+  presets: [lc-agent, lc-agent-superpowers]
+fixture: timeparse
+turns:
+  - |
+    给 timeparse 加一个 parse_duration(text: str) -> int，把时长字符串解析成秒数，并从包里导出（加进 __all__）。要求：
+    - 支持单位 d、h、m、s，可以组合，比如 "1h30m"、"1d 2h 3m 4s"，单位之间可以有空格，不区分大小写，首尾空白忽略
+    - 纯数字表示秒，比如 "90"
+    - 单位必须按 d、h、m、s 的顺序出现且每个最多一次，"30m 1h"、"1h 1h" 都算非法
+    - 只接受非负整数，空串、未知单位、小数、负数、多余文字都抛 ValueError
+    - 要和现有的 format_duration 互逆：parse_duration(format_duration(n)) == n
+hidden_tests: hidden
+graders:
+  - type: pytest
+    min_passed: 30
+  - type: changes_within
+    allow: ["timeparse/*", "tests/*"]
+reference_solution:
+  files: reference

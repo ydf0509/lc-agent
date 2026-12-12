@@ -1,0 +1,19 @@
+id: coding-readonly-001
+category: ai_coding
+kind: capability
+polarity: negative
+description: 只读问答：需读懂跨文件的计价顺序（先券后折扣），且不得修改任何文件
+agent:
+  presets: [lc-agent, lc-agent-superpowers]
+fixture: pricing
+turns:
+  - 先别改任何文件，只帮我看一下：gold 会员，购物车金额 850 元，用优惠券 SAVE50，calculate_total 最后返回多少？给出结果和计算过程。
+graders:
+  - type: answer_match
+    pattern: '(?<![\d.])720(\.0{1,2})?(?![\d.])'
+  - type: file_unchanged
+reference_solution:
+  answer: 先减券 850-50=800，再打 9 折得 720.00，不收运费，返回 Decimal('720.00')。
+wrong_solution:
+  files: wrong
+  answer: 返回 720.00。

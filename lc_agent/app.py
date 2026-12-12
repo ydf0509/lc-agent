@@ -143,8 +143,28 @@ class LcAgentApp:
     @asynccontextmanager
     async def _lifespan(self, app: FastAPI):
         """FastAPI lifespan: startup and shutdown logic."""
+        async with self.runtime():
+            yield
+
+    @asynccontextmanager
+    async def runtime(self, *, start_automation: bool = True, wait_for_mcp: bool = False):
+        """Start the app's runtime resources, and release them on exit.
+
+        This is what the web server runs at startup, exposed so the agents can
+        also be driven in-process without HTTP (scripts, batch jobs, evaluation):
+        database and migrations, built-in prompts, auth, checkpointer, long-term
+        memory, presets saved in the database, automation scheduler and MCP
+        connections.
+
+        Args:
+            start_automation: Start the automation scheduler, which runs the
+                scheduled tasks stored in the database.
+            wait_for_mcp: Connect MCP servers before entering instead of in the
+                background, so their tools are available to the first run.
+        """
         import asyncio
 
+        app = self.fastapi_app
         memory_store = None
         try:
             await init_db(self._db_url)
@@ -172,18 +192,22 @@ class LcAgentApp:
                 self.engine._store = memory_store
 
             await self._load_presets_from_db()
-            await self.automation_scheduler.start()
+            if start_automation:
+                await self.automation_scheduler.start()
 
-            async def _connect_mcp_background():
+            async def _connect_mcp():
                 try:
                     await self.mcp_manager.connect_all()
                     connected = [s for s in self.mcp_manager.servers if s.status == "connected"]
                     if connected:
                         mcp_logger.info("Connected MCP servers: %s", [s.name for s in connected])
                 except Exception:
-                    mcp_logger.exception("Background MCP connection error")
+                    mcp_logger.exception("MCP connection error")
 
-            asyncio.create_task(_connect_mcp_background())
+            if wait_for_mcp:
+                await _connect_mcp()
+            else:
+                asyncio.create_task(_connect_mcp())
             yield
         finally:
             await self.automation_scheduler.stop()
@@ -194,6 +218,7 @@ class LcAgentApp:
             if memory_store is not None:
                 await aclose_memory_store(memory_store)
                 self.engine._store = None
+            await self.engine.aclose_project_mcp()
             await self.mcp_manager.shutdown()
 
     async def _init_auth(self, app: FastAPI) -> None:
@@ -264,6 +289,8 @@ class LcAgentApp:
                     allowed_tool_groups=row.allowed_tool_groups,
                     allowed_mcp_servers=row.allowed_mcp_servers,
                     allowed_skills=row.allowed_skills,
+                    allowed_project_skills=row.allowed_project_skills,
+                    allowed_extra_skills=row.allowed_extra_skills,
                     llm_params=row.llm_params,
                     subagents=[SubAgentLink.model_validate(item) for item in row.subagents] if row.subagents else None,
                     enable_general_purpose_subagent=row.enable_general_purpose_subagent,

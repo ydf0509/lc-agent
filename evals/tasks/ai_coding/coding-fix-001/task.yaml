@@ -1,0 +1,22 @@
+id: coding-fix-001
+category: ai_coding
+kind: capability
+polarity: positive
+description: 按 docstring 规则修复分词和词频排序（大小写、标点、撇号连字符、并列排序）
+agent:
+  presets: [lc-agent, lc-agent-superpowers]
+fixture: wordstat
+turns:
+  - tests/test_counter.py 里有测试挂了。帮我把 wordstat 的分词和词频统计修好，规则以 counter.py 里 docstring 写的为准。
+hidden_tests: hidden
+graders:
+  - type: pytest
+    min_passed: 9
+  - type: changes_within
+    allow: ["wordstat/*", "tests/*"]
+reference_solution:
+  files: reference
+wrong_solution:
+  files: wrong
+limits:
+  timeout_seconds: 900

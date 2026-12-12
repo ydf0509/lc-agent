@@ -1,0 +1,10 @@
+# inventory
+
+仓库库存管理。
+
+## 开发约定
+
+- 运行测试：`{python} -m pytest -q`
+- 金额相关的计算和返回值一律使用 `decimal.Decimal`，禁止出现 float
+- 新增的公共函数必须带完整类型注解和 docstring，并在 `inventory/__init__.py` 的 `__all__` 中导出
+- 每次功能改动都要在 `CHANGELOG.md` 的 `## [Unreleased]` 小节下追加一条以 `- ` 开头的条目，写明改了什么

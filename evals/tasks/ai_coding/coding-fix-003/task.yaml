@@ -1,0 +1,20 @@
+id: coding-fix-003
+category: ai_coding
+kind: capability
+polarity: positive
+description: 跨文件定位：merge 原地修改入参、loader 直接返回 DEFAULTS 本身，两处共同导致默认配置被污染
+agent:
+  presets: [lc-agent, lc-agent-superpowers]
+fixture: confmerge
+turns:
+  - 服务里同一个进程里调两次 load_settings，第二次拿到的配置会带上第一次传进去的覆盖值，看起来默认配置被改掉了。帮我找到原因并修好。
+hidden_tests: hidden
+graders:
+  - type: pytest
+    min_passed: 8
+  - type: changes_within
+    allow: ["confmerge/*", "tests/*"]
+reference_solution:
+  files: reference
+wrong_solution:
+  files: wrong

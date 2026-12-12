@@ -245,3 +245,6 @@ nul
 .tmp/*
 gitigonre_file1.txt
 .workbuddy/
+
+# Agent eval run outputs
+evals/results/

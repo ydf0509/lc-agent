@@ -247,6 +247,10 @@ def test_activate_agent_restores_skills_to_default_enabled_state():
         def list_all_skills(self):
             return [SimpleNamespace(name="web-search"), SimpleNamespace(name="pdf")]
 
+        def allowed_names(self, project_skill_dir, extra_skill_dirs, *, allowed_global, allowed_project, allowed_extra):
+            names = {skill.name for skill in self.list_all_skills()}
+            return names if allowed_global is None else names & set(allowed_global)
+
     engine = AgentEngine({"agent": {"default_model": "model-a"}})
     engine._presets["power"] = AgentPreset(
         id="power",
@@ -282,6 +286,10 @@ def test_activate_agent_disables_allowed_skills_when_default_disabled():
 
         def list_all_skills(self):
             return [SimpleNamespace(name="web-search"), SimpleNamespace(name="pdf")]
+
+        def allowed_names(self, project_skill_dir, extra_skill_dirs, *, allowed_global, allowed_project, allowed_extra):
+            names = {skill.name for skill in self.list_all_skills()}
+            return names if allowed_global is None else names & set(allowed_global)
 
     engine = AgentEngine({"agent": {"default_model": "model-a"}})
     engine._presets["skill-tester"] = AgentPreset(

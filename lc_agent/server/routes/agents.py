@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import select
 
-from lc_agent.core.engine import AgentEngine
+from lc_agent.core.engine import AgentEngine, ProjectScope
 from lc_agent.core.models import AgentPreset, SubAgentLink
 from lc_agent.db.models import AgentPresetDB
 from lc_agent.db.models_auth import User, UserAgentAccess
@@ -55,6 +55,8 @@ class AgentCreateRequest(BaseModel):
     allowed_tool_groups: list[str] | None = None
     allowed_mcp_servers: list[str] | None = None
     allowed_skills: list[str] | None = None
+    allowed_project_skills: list[str] | None = None
+    allowed_extra_skills: list[str] | None = None
     llm_params: dict | None = None
     subagents: list[SubAgentLink] | None = None
     enable_general_purpose_subagent: bool = False
@@ -101,6 +103,8 @@ class AgentUpdateRequest(BaseModel):
     allowed_tool_groups: list[str] | None = None
     allowed_mcp_servers: list[str] | None = None
     allowed_skills: list[str] | None = None
+    allowed_project_skills: list[str] | None = None
+    allowed_extra_skills: list[str] | None = None
     llm_params: dict | None = None
     subagents: list[SubAgentLink] | None = None
     enable_general_purpose_subagent: bool | None = None
@@ -151,6 +155,8 @@ def _preset_to_dict(p: AgentPreset) -> dict:
             "allowed_tool_groups": [],
             "allowed_mcp_servers": [],
             "allowed_skills": [],
+            "allowed_project_skills": [],
+            "allowed_extra_skills": [],
             "source": "code",
             "default_enabled": False,
             "subagents": data.get("subagents"),
@@ -191,6 +197,8 @@ async def list_agents(
             "allowed_tool_groups": row.allowed_tool_groups,
             "allowed_mcp_servers": row.allowed_mcp_servers,
             "allowed_skills": row.allowed_skills,
+            "allowed_project_skills": row.allowed_project_skills,
+            "allowed_extra_skills": row.allowed_extra_skills,
             "llm_params": row.llm_params,
             "source": "user",
             "default_enabled": True,
@@ -352,6 +360,8 @@ async def create_agent(
         allowed_tool_groups=body.allowed_tool_groups,
         allowed_mcp_servers=body.allowed_mcp_servers,
         allowed_skills=body.allowed_skills,
+        allowed_project_skills=body.allowed_project_skills,
+        allowed_extra_skills=body.allowed_extra_skills,
         llm_params=body.llm_params,
         subagents=[item.model_dump() for item in body.subagents] if body.subagents else None,
         enable_general_purpose_subagent=body.enable_general_purpose_subagent,
@@ -376,6 +386,8 @@ async def create_agent(
         allowed_tool_groups=preset_db.allowed_tool_groups,
         allowed_mcp_servers=preset_db.allowed_mcp_servers,
         allowed_skills=preset_db.allowed_skills,
+        allowed_project_skills=preset_db.allowed_project_skills,
+        allowed_extra_skills=preset_db.allowed_extra_skills,
         llm_params=preset_db.llm_params,
         subagents=[SubAgentLink.model_validate(item) for item in preset_db.subagents] if preset_db.subagents else None,
         enable_general_purpose_subagent=preset_db.enable_general_purpose_subagent,
@@ -510,6 +522,8 @@ async def update_agent(
         allowed_tool_groups=preset_db.allowed_tool_groups,
         allowed_mcp_servers=preset_db.allowed_mcp_servers,
         allowed_skills=preset_db.allowed_skills,
+        allowed_project_skills=preset_db.allowed_project_skills,
+        allowed_extra_skills=preset_db.allowed_extra_skills,
         llm_params=preset_db.llm_params,
         subagents=[SubAgentLink.model_validate(item) for item in preset_db.subagents] if preset_db.subagents else None,
         enable_general_purpose_subagent=preset_db.enable_general_purpose_subagent,
@@ -586,7 +600,13 @@ def activate_agent(
     loader = getattr(request.app.state, "skills_loader", None)
     registry = ToolRegistry()
 
-    if preset.allowed_tool_groups == [] and preset.allowed_mcp_servers == [] and preset.allowed_skills == []:
+    scope = ProjectScope.from_preset(preset)
+    skills_blocked = (
+        preset.allowed_skills == []
+        and (scope.root is None or preset.allowed_project_skills == [])
+        and (not scope.extra_skill_dirs or preset.allowed_extra_skills == [])
+    )
+    if preset.allowed_tool_groups == [] and preset.allowed_mcp_servers == [] and skills_blocked:
         return {"agent_id": agent_id, "action": "none", "reason": "preset blocks all"}
 
     target_enabled = preset.default_enabled
@@ -616,11 +636,13 @@ def activate_agent(
 
     changed_skills = []
     if loader:
-        all_skill_names = {skill.name for skill in loader.list_all_skills()}
-        if preset.allowed_skills is None:
-            target_skill_names = sorted(all_skill_names)
-        else:
-            target_skill_names = [name for name in preset.allowed_skills if name in all_skill_names]
+        target_skill_names = sorted(loader.allowed_names(
+            scope.project_skill_dir,
+            scope.extra_skill_dirs,
+            allowed_global=preset.allowed_skills,
+            allowed_project=preset.allowed_project_skills,
+            allowed_extra=preset.allowed_extra_skills,
+        ))
         for skill_name in target_skill_names:
             is_disabled = skill_name in loader.disabled_skills
             if target_enabled and is_disabled:

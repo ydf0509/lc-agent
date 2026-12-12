@@ -19,6 +19,8 @@ export interface AgentPreset {
   allowed_tool_groups: string[] | null
   allowed_mcp_servers: string[] | null
   allowed_skills: string[] | null
+  allowed_project_skills?: string[] | null
+  allowed_extra_skills?: string[] | null
   llm_params: Record<string, any> | null
   subagents: AgentSubagentConfig[] | null
   enable_general_purpose_subagent: boolean

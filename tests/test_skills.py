@@ -74,18 +74,16 @@ def test_overlay_overrides_global(skills_dir, tmp_path):
     )
 
     loader = LcAgentSkillLoader([str(skills_dir)])
-    loader.set_project_overlay(str(overlay.parent))
+    view = loader.view(str(overlay.parent))
 
-    visible = {s.name: s for s in loader.list_skills()}
+    visible = {s.name: s for s in view.list_skills()}
     assert visible["coding-assistant"].description == "Project coding help"
-    assert loader.resolve_root("coding-assistant") == overlay
+    assert view.resolve_root("coding-assistant") == overlay
 
-    # The global report never sees the overlay
+    # The loader itself and the global report never see the overlay
+    assert loader.resolve_root("coding-assistant") == skills_dir / "coding"
     global_skills = {s.name: s for s in loader.list_global_skills()}
     assert global_skills["coding-assistant"].description == "Expert coding help"
-
-    loader.set_project_overlay(None)
-    assert loader.resolve_root("coding-assistant") == skills_dir / "coding"
 
 
 def test_skill_prompt_supports_direct_slash_commands():

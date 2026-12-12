@@ -1459,79 +1459,41 @@ function getAgentIcon(agent: AgentPreset): string {
   return '🤖'
 }
 
-function _distributeAllowedSkills(allowedSkills: string[] | null) {
-  const globalNames = new Set(dialogGlobalSkills.value.map(s => s.name))
-  const projectNames = new Set(dialogProjectSkills.value.map(s => s.name))
-  const extraNames = new Set(dialogExtraSkills.value.map(s => s.name))
-  const hasProject = projectNames.size > 0
-  const hasExtra = extraNames.size > 0
+type SkillScopeMode = 'all' | 'none' | 'custom'
 
-  if (allowedSkills === null) {
-    globalSkillsMode.value = 'all'; selectedGlobalSkills.value = []
-    projectSkillsMode.value = 'all'; selectedProjectSkills.value = []
-    extraSkillsMode.value = 'all'; selectedExtraSkills.value = []
-    return
-  }
-  if (allowedSkills.length === 0) {
-    globalSkillsMode.value = 'none'; selectedGlobalSkills.value = []
-    projectSkillsMode.value = 'none'; selectedProjectSkills.value = []
-    extraSkillsMode.value = 'none'; selectedExtraSkills.value = []
-    return
-  }
-  const allowedSet = new Set(allowedSkills)
-  const allowedGlobal = [...globalNames].filter(n => allowedSet.has(n))
-  if (allowedGlobal.length === 0) {
-    globalSkillsMode.value = 'none'; selectedGlobalSkills.value = []
-  } else if (allowedGlobal.length === globalNames.size) {
-    globalSkillsMode.value = 'all'; selectedGlobalSkills.value = []
-  } else {
-    globalSkillsMode.value = 'custom'; selectedGlobalSkills.value = allowedGlobal
-  }
-  if (!hasProject) {
-    projectSkillsMode.value = 'all'; selectedProjectSkills.value = []
-  } else {
-    const allowedProject = [...projectNames].filter(n => allowedSet.has(n))
-    if (allowedProject.length === 0) {
-      projectSkillsMode.value = 'none'; selectedProjectSkills.value = []
-    } else if (allowedProject.length === projectNames.size) {
-      projectSkillsMode.value = 'all'; selectedProjectSkills.value = []
-    } else {
-      projectSkillsMode.value = 'custom'; selectedProjectSkills.value = allowedProject
-    }
-  }
-  if (!hasExtra) {
-    extraSkillsMode.value = 'all'; selectedExtraSkills.value = []
-  } else {
-    const allowedExtra = [...extraNames].filter(n => allowedSet.has(n))
-    if (allowedExtra.length === 0) {
-      extraSkillsMode.value = 'none'; selectedExtraSkills.value = []
-    } else if (allowedExtra.length === extraNames.size) {
-      extraSkillsMode.value = 'all'; selectedExtraSkills.value = []
-    } else {
-      extraSkillsMode.value = 'custom'; selectedExtraSkills.value = allowedExtra
-    }
-  }
+// One scope's saved allow-list: null = 全部 (every skill the scope holds at run time), [] = 无, [...] = 自定义.
+function _scopeModeFrom(saved: string[] | null | undefined, present: string[]): [SkillScopeMode, string[]] {
+  if (saved == null) return ['all', []]
+  if (saved.length === 0) return ['none', []]
+  const presentSet = new Set(present)
+  return ['custom', saved.filter(n => presentSet.has(n))]
 }
 
-function _computeAllowedSkills(): string[] | null {
-  const hasProject = dialogProjectSkills.value.length > 0
-  const hasExtra = dialogExtraSkills.value.length > 0
-  const effectiveProjectMode = hasProject ? projectSkillsMode.value : 'all'
-  const effectiveExtraMode = hasExtra ? extraSkillsMode.value : 'all'
-  if (globalSkillsMode.value === 'all' && effectiveProjectMode === 'all' && effectiveExtraMode === 'all') return null
-  const globalAllowed =
-    globalSkillsMode.value === 'all' ? dialogGlobalSkills.value.map(s => s.name) :
-    globalSkillsMode.value === 'none' ? [] :
-    selectedGlobalSkills.value
-  const projectAllowed = !hasProject ? [] :
-    projectSkillsMode.value === 'all' ? dialogProjectSkills.value.map(s => s.name) :
-    projectSkillsMode.value === 'none' ? [] :
-    selectedProjectSkills.value
-  const extraAllowed = !hasExtra ? [] :
-    extraSkillsMode.value === 'all' ? dialogExtraSkills.value.map(s => s.name) :
-    extraSkillsMode.value === 'none' ? [] :
-    selectedExtraSkills.value
-  return [...globalAllowed, ...projectAllowed, ...extraAllowed]
+function _scopeAllowed(mode: SkillScopeMode, selected: string[]): string[] | null {
+  return mode === 'all' ? null : mode === 'none' ? [] : [...selected]
+}
+
+function _distributeAllowedSkills(agent: AgentPreset) {
+  ;[globalSkillsMode.value, selectedGlobalSkills.value] =
+    _scopeModeFrom(agent.allowed_skills, dialogGlobalSkills.value.map(s => s.name))
+  ;[projectSkillsMode.value, selectedProjectSkills.value] =
+    _scopeModeFrom(agent.allowed_project_skills, dialogProjectSkills.value.map(s => s.name))
+  ;[extraSkillsMode.value, selectedExtraSkills.value] =
+    _scopeModeFrom(agent.allowed_extra_skills, dialogExtraSkills.value.map(s => s.name))
+}
+
+function _computeAllowedSkills(): {
+  allowed_skills: string[] | null
+  allowed_project_skills: string[] | null
+  allowed_extra_skills: string[] | null
+} {
+  return {
+    allowed_skills: _scopeAllowed(globalSkillsMode.value, selectedGlobalSkills.value),
+    allowed_project_skills: form.value.project_mode
+      ? _scopeAllowed(projectSkillsMode.value, selectedProjectSkills.value)
+      : null,
+    allowed_extra_skills: _scopeAllowed(extraSkillsMode.value, selectedExtraSkills.value),
+  }
 }
 
 function _applyAgentToToolsMode(agent: AgentPreset) {
@@ -1601,7 +1563,7 @@ async function _loadAgentIntoForm(agent: AgentPreset) {
     if (seq !== _loadSeq) return  // a newer load started; discard stale result
 
     availableSubagents.value = subagents
-    _distributeAllowedSkills(agent.allowed_skills)
+    _distributeAllowedSkills(agent)
 
     await nextTick()
     if (seq !== _loadSeq) return
@@ -1745,7 +1707,7 @@ async function handleCopy() {
   if (seq !== _loadSeq) return
 
   availableSubagents.value = subagents
-  _distributeAllowedSkills(agent.allowed_skills)
+  _distributeAllowedSkills(agent)
   boundPromptIds.value = copiedBoundIds
 
   selectedAgentId.value = null
@@ -1801,7 +1763,7 @@ async function handleSave() {
       mcpMode.value === 'none' ? [] :
       selectedMcpServers.value
 
-    const allowed_skills = _computeAllowedSkills()
+    const allowedSkills = _computeAllowedSkills()
 
     if (form.value.project_mode && !form.value.project_root.trim()) {
       ElMessage.error('开启项目模式时，必须填写项目根目录')
@@ -1905,7 +1867,7 @@ async function handleSave() {
       can_be_mcp: (form.value as any).can_be_mcp ?? false,
       allowed_tool_groups,
       allowed_mcp_servers,
-      allowed_skills,
+      ...allowedSkills,
       llm_params: form.value.llm_params || null,
       subagents: normalizedSubagents.length > 0 ? normalizedSubagents : null,
       enable_general_purpose_subagent: form.value.enable_general_purpose_subagent,

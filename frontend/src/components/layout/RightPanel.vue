@@ -744,7 +744,7 @@ async function openDetail(mode: 'tool-group' | 'mcp' | 'skill', title: string, d
   detailModal.title = title
   if (mode === 'skill' && data?.name && !data.body) {
     try {
-      const detail = await api.getSkillDetail(data.name)
+      const detail = await toolsStore.getSkillDetailForCurrentAgent(data.name)
       detailModal.data = { ...data, ...detail }
     } catch {
       detailModal.data = data
