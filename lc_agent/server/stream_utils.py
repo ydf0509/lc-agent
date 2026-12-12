@@ -17,6 +17,27 @@ from lc_agent.utils.error_text import safe_error_text, safe_traceback_text
 from lc_agent.utils.image_tokens import estimate_content_image_tokens
 
 
+# 展示文本里的思考块与 UI 标记都不算“回答”。思考块可能因流式中断没有闭合，
+# 这时从 THINK_START 一直吃到字符串末尾。
+_THINK_BLOCK_RE = re.compile(r"<!--THINK_START-->.*?(?:<!--THINK_END-->|$)", re.DOTALL)
+_DISPLAY_MARKER_RE = re.compile(
+    r"<!--(?:TOOL:\d+|HTTP:\d+|SUMMARIZE:\d+:\d+|SUMMARIZE_FAIL:[^>]*)-->"
+)
+
+
+def has_visible_answer(content_parts: list[str]) -> bool:
+    """Whether accumulated display content contains a user-visible answer.
+
+    Thinking-only rounds (reasoning_content streamed into the thinking block,
+    no ``content`` delta) are not answers. UI markers such as ``<!--HTTP:n-->``
+    are not answers either.
+    """
+    text = "".join(content_parts)
+    text = _THINK_BLOCK_RE.sub("", text)
+    text = _DISPLAY_MARKER_RE.sub("", text)
+    return bool(text.strip())
+
+
 def _tool_result_display(output: Any) -> tuple[str, int, int]:
     """工具输出 → ``(展示文本, 图片张数, 图片估算 token)``。
 

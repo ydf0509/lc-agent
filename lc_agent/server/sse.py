@@ -669,6 +669,15 @@ async def _send_stream(thread_id: str, req: RunStreamRequest, request: Request):
 
             done_payload: dict[str, Any] = {}
             chat_usage = stream_utils.split_chat_usage_rounds(usage_rounds)
+            # 模型只输出 reasoning_content、content 为空且没有工具调用时，
+            # LangGraph 会把它当成正常结束。这不是可交付的回答，必须显式报错，
+            # 不能静默 done（前端会只剩一块折叠的“思考过程”）。
+            empty_answer = (
+                not interrupt_sent
+                and not tool_calls
+                and bool(chat_usage)
+                and not stream_utils.has_visible_answer(content_parts)
+            )
             if chat_usage:
                 done_payload["usage"] = chat_usage
             if http_traces:
@@ -698,9 +707,19 @@ async def _send_stream(thread_id: str, req: RunStreamRequest, request: Request):
                 )
             round_finalized = True
 
-            yield stream_utils.format_sse_event("done", done_payload)
-
             asyncio.create_task(persistence.increment_session_message_count(thread_id))
+
+            if empty_answer:
+                yield stream_utils.format_sse_event("error", {
+                    "title": "模型没有产生回答",
+                    "detail": "本轮模型只输出了思考内容，没有给出最终回答。请重新发送，或换一个模型再试。",
+                    "suggestions": ["点击重试或重新发送", "如果反复出现，换一个模型再试"],
+                    "error_code": "EMPTY_ANSWER",
+                    "message": "Empty assistant answer",
+                })
+                return
+
+            yield stream_utils.format_sse_event("done", done_payload)
 
             if is_first:
                 asyncio.create_task(
@@ -1030,6 +1049,14 @@ async def _resume_stream(thread_id: str, req: RunStreamRequest, request: Request
                     yield stream_utils.format_sse_event("content", {"content": marker})
             done_payload: dict[str, Any] = {"is_resume": True}
             resume_chat_usage = stream_utils.split_chat_usage_rounds(usage_rounds)
+            # 续跑同样可能是“只有思考、没有回答”。tool_calls 里含续跑前已有的工具卡，
+            # 所以这里用新增工具数判断，而不是 not tool_calls。
+            resume_empty_answer = (
+                not interrupt_sent
+                and len(tool_calls) <= len(existing_tool_calls)
+                and bool(resume_chat_usage)
+                and not stream_utils.has_visible_answer(content_parts)
+            )
             if resume_chat_usage:
                 done_payload["usage"] = resume_chat_usage
             if http_traces:
@@ -1055,6 +1082,16 @@ async def _resume_stream(thread_id: str, req: RunStreamRequest, request: Request
                     resume_duration_ms=int((time.time() - stream_start_time) * 1000),
                 )
             round_finalized = True
+
+            if resume_empty_answer:
+                yield stream_utils.format_sse_event("error", {
+                    "title": "模型没有产生回答",
+                    "detail": "本轮模型只输出了思考内容，没有给出最终回答。请重新发送，或换一个模型再试。",
+                    "suggestions": ["点击重试或重新发送", "如果反复出现，换一个模型再试"],
+                    "error_code": "EMPTY_ANSWER",
+                    "message": "Empty assistant answer",
+                })
+                return
 
             yield stream_utils.format_sse_event("done", done_payload)
 

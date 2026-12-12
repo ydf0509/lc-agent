@@ -12,6 +12,7 @@
     "test:chat-history": "node scripts/check-chat-history-contract.mjs",
     "test:round-file-card": "node scripts/check-round-file-card-contract.mjs",
     "test:chat-edit": "node scripts/check-chat-edit-contract.mjs",
+    "test:chat-replay-history": "node scripts/check-replay-history-unit.mjs",
     "test:chat-identity": "node scripts/check-chat-identity-thinking-contract.mjs",
     "test:chat-connection": "node scripts/check-chat-connection-contract.mjs",
     "test:client-id": "node scripts/check-client-id-contract.mjs",

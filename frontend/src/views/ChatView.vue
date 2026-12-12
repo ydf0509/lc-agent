@@ -401,6 +401,7 @@ import { useAgentsStore } from '@/stores/agents'
 import { useToolsStore } from '@/stores/tools'
 import { useFileChangesStore } from '@/stores/file-changes'
 import { renderMarkdown } from '@/utils/markdown'
+import { buildReplayHistory } from '@/utils/replayHistory'
 import { api } from '@/api/http'
 import ChatInput from '@/components/chat/ChatInput.vue'
 import InterruptDialog from '@/components/chat/InterruptDialog.vue'
@@ -1154,24 +1155,9 @@ function stripUiMarkers(content: string): string {
 }
 
 function getReplayHistory(beforeMessageId: string): ReplayMessage[] {
-  const idx = messages.value.findIndex(msg => msg.id === beforeMessageId)
-  if (idx < 0) return []
-
-  return messages.value
-    .slice(0, idx)
-    .filter((msg): msg is typeof msg & { role: 'user' | 'assistant' } =>
-      msg.role === 'user' || msg.role === 'assistant',
-    )
-    .map(msg => {
-      if (msg.role === 'user' && Array.isArray(msg.content)) {
-        return { role: msg.role, content: msg.content }
-      }
-      const text = typeof msg.content === 'string' ? msg.content : ''
-      return { role: msg.role, content: stripUiMarkers(text) }
-    })
-    .filter(msg =>
-      Array.isArray(msg.content) ? msg.content.length > 0 : msg.content.trim().length > 0,
-    )
+  // 编辑点之前的历史必须只回放“最终回答”：assistant 气泡里的思考正文
+  // 不能当成回答再喂给模型，否则模型会模仿“只思考不回答”的历史。
+  return buildReplayHistory(messages.value, beforeMessageId)
 }
 
 function parseSegments(content: string, toolCalls?: ToolCall[]): ContentSegment[] {

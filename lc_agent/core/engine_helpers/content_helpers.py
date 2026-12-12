@@ -1,5 +1,19 @@
 """Message content conversion helpers."""
+import re
 from typing import Any
+
+
+# 历史重放时 assistant 的展示文本是“思考正文 + 回答”混合的：
+# 思考正文用 <!--THINK_START--> / <!--THINK_END--> 包裹，可能因流式中断没有闭合。
+_THINK_BLOCK_RE = re.compile(r"<!--THINK_START-->.*?(?:<!--THINK_END-->|$)", re.DOTALL)
+_THINK_MARKER_RE = re.compile(r"<!--(?:THINK_START|THINK_END)-->")
+
+
+def _strip_assistant_thinking(content: str) -> str:
+    """去掉 assistant 历史里的思考正文，只留真正回答给用户的正文。"""
+    text = _THINK_BLOCK_RE.sub("", content)
+    text = _THINK_MARKER_RE.sub("", text)
+    return text.strip()
 
 
 _IMAGE_BLOCK_TYPES = frozenset({"image", "image_url"})
@@ -75,8 +89,15 @@ def _convert_text_file_blocks(content: list[dict[str, Any]]) -> list[dict[str, A
 
 
 def _convert_history_item(item: dict[str, Any]) -> dict[str, Any]:
-    """Convert text_file blocks in a history message's content."""
+    """Convert history item content before replaying it to the model.
+
+    Thinking blocks in assistant display content must never be replayed as
+    assistant answers; otherwise the model imitates a "think but never answer"
+    history. This is defence-in-depth: the web client already strips them.
+    """
     content = item.get("content")
     if isinstance(content, list):
         return {**item, "content": _convert_text_file_blocks(content)}
+    if isinstance(content, str) and item.get("role") == "assistant":
+        return {**item, "content": _strip_assistant_thinking(content)}
     return item
