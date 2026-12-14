@@ -265,7 +265,8 @@ Skills 是 AI 可动态加载的指令工作流：每个 Skill 是一个目录�
 - 每个 Agent 只看到自己项目的 Skills，多个项目的 Agent 交替或并发运行互不影响；子 Agent 使用父 Agent 所在项目的 Skills
 
 ### Agent 预设过滤
-- Agent 预设可精确控制哪些 Skills 可用（三值语义）
+- Agent 预设按全局、项目、额外目录三类分别控制哪些 Skills 可用，每类都是三值语义：全部 / 无 / 指定列表
+- "全部"在运行时按目录里实际有的 Skills 展开：往项目 `.agents/skills/` 新加的 Skill，新会话即可用（目录扫描最多 60 秒刷新一次），不需要重新保存 Agent 或重启服务
 
 ### 框架内置 Skills
 - **百度搜索**：关键词搜索 + 网页正文提取

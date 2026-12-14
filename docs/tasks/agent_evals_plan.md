@@ -157,7 +157,7 @@ limits:
 
 ### A. ai coding（10 题，`lc-agent` 和 `lc-agent-superpowers` 各跑一遍）
 
-项目模式会读取项目根目录的 `AGENTS.md` 和 `.agents/skills/`，所以 fixture 可以带这两样东西，用来测 Agent 是否遵守项目规则、是否用上项目技能。被测预设复制到评测工作区时，如果原预设允许了它项目里的全部技能（页面上"项目 Skills"选"全部"），副本改为允许工作区项目的全部技能，见第 13.1 节第 3 条。
+项目模式会读取项目根目录的 `AGENTS.md` 和 `.agents/skills/`，所以 fixture 可以带这两样东西，用来测 Agent 是否遵守项目规则、是否用上项目技能。预设里项目 Skills 选"全部"时，复制到评测工作区后就是工作区项目的全部技能，见第 13.1 节第 3 条。
 
 | id | 内容 | 正/反 | 主判分器 |
 |---|---|---|---|
@@ -424,9 +424,10 @@ python -m evals.runner.report --compare evals/results/A evals/results/B
 2. **工具抛异常会直接终止整个对话（已修复）**。MCP 修复后的重跑里仍有 1 次无效：GLM 给 `search_files` 传了少一个字符的路径，工具抛 `PermissionError`。`create_agent` 的 ToolNode 只把参数校验错误转成消息，其他异常一律向外抛，整轮对话报错结束；日常使用中模型传错路径也会这样。
    - 修复：按 LangChain 官方"工具错误处理"的做法，新增 `ToolErrorMiddleware`（`lc_agent/middlewares/tool_errors.py`），同时实现同步和异步的 `wrap_tool_call`，放在中间件链最外层，主 Agent 和子 Agent 都生效。工具抛出的异常变成 `status="error"` 的 ToolMessage 返回给模型，内容是异常类型和信息，并提示检查参数或换一种方式；完整堆栈照常记到日志，工具自身的 bug 不会被悄悄吞掉。LangGraph 的流程控制异常（审批和 `ask_user` 的中断等 `GraphBubbleUp`）和任务取消照常向外抛。
    - 验证：`tests/test_tool_error_middleware.py` 覆盖同步工具异常、异步工具异常、`ask_user` 中断、审批拒绝四种情况；去掉中间件后两个异常用例失败，加上后全部通过，全量 645 passed。另外用 bfzs 真实配置和 deepseek 做了端到端验证：项目模式下让模型搜索项目目录之外的路径，工具报 `PermissionError`，模型收到错误后向用户说明了原因，对话正常结束。
-3. **项目技能在评测里加载不到（评测程序的问题，已修复；框架行为正确）**。M1 基线里 `coding-projskill-001` 调用 `skill__load_skill("release")` 得到 "Skill not found"。最初判断是"项目技能被预设的技能白名单过滤"，这个结论是错的。页面上项目 Skills 有单独的"全部 / 无 / 自定义"开关，`lc-agent` 两个预设选的都是"全部"，框架按配置执行没有问题。真正原因是：页面把"全部"保存成当时项目里所有技能名的列表（`allowed_skills` 里包含 `D:\codes\lc-agent\.agents\skills` 的 30 个技能名）。评测把预设复制一份、把项目根目录换成 fixture 工作区后，列表里还是 lc-agent 项目的技能名，fixture 的 `release` 不在里面，于是被过滤掉了。
-   - 修复（`evals/runner/harness.py`）：复制预设时，如果原预设允许了它项目里的全部技能，就去掉这些技能名，换成工作区项目的全部技能名；项目 Skills 选"无"或"自定义"时保持原样。
-   - 验证：评测 `20261212-184125-projskill-allowlist`（两个模型 × 两个预设 × 2 次）8 次全部通过，每次都通过 `skill__load_skill("release")` 成功加载了项目技能，没有再出现 "Skill not found"。
+3. **项目技能"全部"保存成了当时的技能名列表（已修复）**。M1 基线里 `coding-projskill-001` 调用 `skill__load_skill("release")` 得到 "Skill not found"。最初判断为"项目技能被预设的技能白名单过滤"，这个结论是错的：页面上项目 Skills 有单独的"全部 / 无 / 自定义"开关，`lc-agent` 两个预设选的都是"全部"。真正原因是页面把全局、项目、额外三类合并存进一个 `allowed_skills` 字段，只要有一类不是"全部"，就把"全部"展开成保存那一刻的技能名列表（这两个预设里存着 `D:\codes\lc-agent\.agents\skills` 的 30 个技能名）。后果有两个：往项目里新加的技能，这个 Agent 新开会话、重启服务都用不了，只有重新保存才行，重新打开编辑框时项目 Skills 还会显示成"自定义"；评测把预设复制到 fixture 工作区后，列表里还是 lc-agent 项目的技能名，fixture 的 `release` 被过滤掉。
+   - 修复：三类分别保存。`allowed_skills` 只管全局技能，新增 `allowed_project_skills`、`allowed_extra_skills` 两个字段（迁移 `20261212_scoped_allowed_skills` 只加两列，旧数据不改写；已有预设的两个新字段为空，即"全部"）。每类 `null` 表示全部、`[]` 表示无、列表表示自定义。运行时由 `LcAgentSkillLoader.allowed_view` 按目录里实际有的技能展开"全部"，同名技能归属于胜出目录所在的那一类。页面按三类分别保存和回显，右侧面板按技能所属类别判断是否允许；"恢复默认开关"接口按同样规则计算。评测程序里临时加的"复制预设时替换项目技能名"随之删除。
+   - 验证：`tests/test_project_scope.py` 新增用例覆盖"Agent 已构建后往项目里新加技能，新会话即可用""项目选无 / 自定义""同名覆盖时按胜出目录的类别判断"；全量 657 passed。用 bfzs 数据库副本跑迁移后，`lc-agent` 两个预设的项目技能都是"全部"（30/30），全局部分仍是原来的自定义列表。在副本上起的页面里新建项目 Agent（全局无、项目全部），对话时它看到项目里的两个技能；Agent 已在运行时再往项目里加第三个技能，等过 60 秒扫描间隔后新会话就看到了三个，没有重新保存，也没有重启；重新打开编辑框，项目 Skills 显示"已允许全部 3 个项目 Skills"。修复前的评测重跑 `20261212-184125-projskill-allowlist`（8 次全部通过并成功加载 `release`）用的是评测程序里的临时替换，现已删除。
+
 4. **项目技能和项目 MCP 是进程级状态（已修复）**。原实现里只有一个共用的技能加载器，构建哪个 Agent 就把它的"当前项目目录"切到哪个项目，而每个 Agent 每次调用模型都重读这个加载器，所以几个项目的 Agent 交替或并发使用时，都会看到最后被切到的那个项目的技能；网页上查看某个项目的技能列表也会改掉它。项目 MCP 同理：每次发起对话都先清掉所有项目级 MCP 再连当前项目的，别的会话（包括非项目会话）一句话就能断开正在使用的项目 MCP，同名的项目 MCP 还会把全局那个顶替掉，影响所有 Agent。评测侧当时对带项目技能的题目用独占运行规避。
    - 修复：每个 Agent 构建时按自己的项目组装，不再切换共享对象。技能加载器改为按"全局 + 本项目（及预设的额外技能目录）"返回独立视图（`LcAgentSkillLoader.view`），目录扫描结果和视图按目录缓存，网页上禁用技能仍对所有视图立即生效。项目 MCP 改为每个项目根目录一个独立的连接管理器，同一项目的会话共用，`mcp.json` 内容变化时才重连，应用关闭时统一断开；同名项目 MCP 只对该项目的 Agent 覆盖全局那个。子 Agent 继承父 Agent 的项目范围（`ProjectScope`），缓存按项目区分。技能和 MCP 的列表、详情、刷新、启停接口改为带 `project_root` 参数，不再改动共享状态，前端按当前 Agent 传入。评测运行器去掉了独占运行。
    - 验证：`tests/test_project_scope.py` 覆盖两个项目的 Agent 交替运行、和非项目 Agent 一起并发运行、子 Agent 跟随父 Agent 的项目、查看某个项目的技能列表不影响其他 Agent、项目 MCP 不被其他会话断开、同名覆盖只对本项目生效、`mcp.json` 变化才重连，以及相关接口。把旧的共享状态行为放回去，交替、并发、子 Agent 三个用例都会失败。全量 653 passed。用 bfzs 真实配置和 deepseek 让两个项目的 Agent 先交替再并发地列出自己看到的技能，每次都只有自己项目的那个。评测 `20261212-183112-scope-fix`（`coding-projskill-001` 和 `coding-fix-001` 一起并发，各 2 次 × 2 个预设）没有无效运行，唯一的失败是模型自己改错了代码。这次运行时评测程序还没修第 3 条的问题，项目技能仍加载不到，模型是用文件工具读到 `SKILL.md` 的；修复后的重跑见第 3 条。
